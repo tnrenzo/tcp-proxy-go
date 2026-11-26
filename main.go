@@ -7,57 +7,113 @@ import (
 	"net"
 	"os"
 	"strconv"
+
+	"github.com/hashicorp/yamux"
 )
 
-func server(addr string, port int, targetaddr string, targetport int) {
-	local := net.JoinHostPort(addr, strconv.Itoa(port))
-	ln, err := net.Listen("tcp", local)
+type Tunnel struct {
+	host string
+}
+
+type ServiceHost struct {
+	host string
+}
+
+func newTunnel(address string, port int) *Tunnel {
+	return &Tunnel{
+		host: net.JoinHostPort(address, strconv.Itoa(port)),
+	}
+}
+
+func newServiceHost(address string, port int) *ServiceHost {
+	return &ServiceHost{
+		host: net.JoinHostPort(address, strconv.Itoa(port)),
+	}
+}
+
+func pipe(a, b net.Conn) {
+	/* Copies bytes both ways between connections */
+	defer a.Close()
+	defer b.Close()
+
+	go func() {
+		r, err := io.Copy(b, a)
+		// ignore close errors to prevent log spam
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Println(err)
+		}
+		log.Printf("recv/send %d bytes", r)
+	}()
+
+	s, err := io.Copy(a, b)
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Println(err)
+	}
+	log.Printf("recv/send %d bytes", s)
+
+}
+
+func service(tunnel Tunnel, host ServiceHost) {
+	listener, err := net.Listen("tcp", tunnel.host)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer ln.Close()
+
+	conn, err := listener.Accept()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	session, err := yamux.Server(conn, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	for {
-		conn, err := ln.Accept()
+		stream, err := session.Accept()
 		if err != nil {
 			log.Fatal(err)
 		}
 
-		go func() {
-			handle(conn, targetaddr, targetport)
-		}()
+		d, err := net.Dial("tcp", host.host)
+		if err != nil {
+			log.Println(err)
+			continue
+		}
+
+		go pipe(stream, d)
 	}
 }
 
-func handle(conn net.Conn, targetaddr string, targetport int) {
-	defer conn.Close()
-
-	forward := net.JoinHostPort(targetaddr, strconv.Itoa(targetport))
-	d, err := net.Dial("tcp", forward)
+func local(tunnel Tunnel, host ServiceHost) {
+	dial, err := net.Dial("tcp", tunnel.host)
 	if err != nil {
-		log.Println(err)
-		return
+		log.Fatal(err)
 	}
-	defer d.Close()
 
-	go func() {
-		read, err := io.Copy(d, conn)
-		// ignore close errors to prevent log spam
-		if err != nil && !errors.Is(err, net.ErrClosed) {
+	session, err := yamux.Client(dial, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	listener, err := net.Listen("tcp", host.host)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
 			log.Println(err)
-			return
+			continue
 		}
-		log.Printf("got %d bytes", read)
-		d.Close()
-	}()
-
-	out_written, err := io.Copy(conn, d)
-
-	// ignore close errors to prevent log spam
-	if err != nil && !errors.Is(err, net.ErrClosed) {
-		log.Println(err)
+		stream, err := session.Open()
+		if err != nil {
+			log.Println(err)
+			continue
+		}
+		go pipe(conn, stream)
 	}
-	log.Printf("send %d bytes", out_written)
 }
 
 func main() {
@@ -68,11 +124,15 @@ func main() {
 		log.Fatal()
 	}
 
+	tun := newTunnel("127.0.0.1", 10000)
+	m1 := newServiceHost("127.0.0.1", 8000)
+	m2 := newServiceHost("127.0.0.1", 28000)
+
 	switch argv[1] {
-	case "m1":
-		server("127.0.0.1", 7000, "127.0.0.1", 8000)
-	case "m2":
-		server("127.0.0.1", 28000, "127.0.0.1", 7000)
+	case "service":
+		service(*tun, *m1)
+	case "local":
+		local(*tun, *m2)
 	default:
 		log.Println("Unknown Command")
 	}
