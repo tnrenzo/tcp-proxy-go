@@ -118,11 +118,6 @@ func local(tunnel Tunnel, host ServiceHost) {
 
 func main() {
 	argv := os.Args
-	argc := len(argv)
-
-	if argc == 1 {
-		log.Fatal()
-	}
 
 	tun := newTunnel("127.0.0.1", 10000)
 	m1 := newServiceHost("127.0.0.1", 8000)
