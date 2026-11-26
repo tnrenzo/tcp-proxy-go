@@ -60,17 +60,6 @@ func handle(conn net.Conn, targetaddr string, targetport int) {
 	log.Printf("send %d bytes", out_written)
 }
 
-func client(targetaddr string, targetport int) {
-	a := net.JoinHostPort(targetaddr, strconv.Itoa(targetport))
-	conn, err := net.Dial("tcp", a)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer conn.Close()
-
-	io.Copy(os.Stdout, conn)
-}
-
 func main() {
 	argv := os.Args
 	argc := len(argv)
@@ -80,10 +69,10 @@ func main() {
 	}
 
 	switch argv[1] {
-	case "server":
-		server("127.0.0.1", 28000, "127.0.0.1", 8000)
-	case "client":
-		client("127.0.0.1", 12000)
+	case "m1":
+		server("127.0.0.1", 7000, "127.0.0.1", 8000)
+	case "m2":
+		server("127.0.0.1", 28000, "127.0.0.1", 7000)
 	default:
 		log.Println("Unknown Command")
 	}
