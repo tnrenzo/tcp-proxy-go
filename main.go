@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -25,6 +24,7 @@ type Endpoint struct {
 }
 
 const headersize = 2
+
 type StreamHeader struct {
 	Port uint16
 }
@@ -66,90 +66,128 @@ func pipe(a, b net.Conn) {
 		r, err := io.Copy(b, a)
 		// ignore close errors to prevent log spam
 		if err != nil && !errors.Is(err, net.ErrClosed) {
-			log.Println(err)
+			log.Println("[WARN]", err)
 		}
-		log.Printf("recv/send %d bytes", r)
+		log.Printf("[INFO] %s->%s: %d bytes", a.RemoteAddr().String(), b.RemoteAddr().String(), r) // src->dst
 	}()
 
 	s, err := io.Copy(a, b)
 	if err != nil && !errors.Is(err, net.ErrClosed) {
-		log.Println(err)
+		log.Println("[WARN]", err)
 	}
-	log.Printf("recv/send %d bytes", s)
+	log.Printf("[INFO] %s->%s: %d bytes", b.RemoteAddr().String(), a.RemoteAddr().String(), s)
 
 }
 
-func runEntry(tunnel Tunnel, host Endpoint) {
+// runEntry: waits for exits to connect to the tunnel address and serves each one in its own goroutine.
+// Only service.addr is used; the port to dial comes from each stream's header (service.port is ignored).
+func runEntry(tunnel Tunnel, service Endpoint, remotePortsList []uint16) {
+	log.Printf("[INFO] (entrynode) forwaring %d-%d\n", remotePortsList[0], remotePortsList[len(remotePortsList)-1])
 	listener, err := net.Listen("tcp", tunnel.addr)
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	conn, err := listener.Accept()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	session, err := yamux.Server(conn, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	for {
-		stream, err := session.Accept()
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		_, err = ReadHeader(stream)
-		if err != nil {
-			log.Println(err)
-			stream.Close()
-			continue
-		}
-
-		d, err := net.Dial("tcp", net.JoinHostPort(host.addr, strconv.Itoa(host.port)))
-		if err != nil {
-			log.Println(err)
-			stream.Close()
-			continue
-		}
-
-		go pipe(stream, d)
-	}
-}
-
-func runExit(tunnel Tunnel, host Endpoint, remotePort uint16) {
-	fmt.Printf("(local) started on %s:%d, target %d\n", host.addr, host.port, remotePort)
-	dial, err := net.Dial("tcp", tunnel.addr)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	session, err := yamux.Client(dial, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	listener, err := net.Listen("tcp", net.JoinHostPort(host.addr, strconv.Itoa(host.port)))
-	if err != nil {
-		log.Fatal(err)
-	}
+	log.Printf("[INFO] waiting for exit to connect on %s...\n", tunnel.addr)
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			log.Println(err)
+			log.Println("[WARN]", err)
+			continue
+		}
+		log.Printf("[INFO] %s connected to tunnel\n", conn.RemoteAddr().String())
+
+		session, err := yamux.Server(conn, nil)
+		if err != nil {
+			log.Println("[WARN]", err)
+			continue
+		}
+
+		go serveTunnel(session, service, remotePortsList)
+	}
+}
+
+// serveTunnel: for every stream of one tunnel, reads the wanted port, checks it is inside the allowed range
+// (first and last of remotePortsList) and, if so, dials it on service.addr and pipes the two together.
+func serveTunnel(session *yamux.Session, service Endpoint, remotePortsList []uint16) {
+	defer log.Printf("[INFO] tunnel from %s closed. waiting for new conn...\n", session.RemoteAddr().String())
+	defer session.Close()
+	for {
+		stream, err := session.Accept()
+		if err != nil {
+			log.Println("[WARN]", err)
+			return // tunnel is dead atp
+		}
+
+		header, err := ReadHeader(stream)
+		if err != nil {
+			log.Println("[WARN]", err)
+			stream.Close()
+			continue
+		}
+
+		first, last := remotePortsList[0], remotePortsList[len(remotePortsList)-1]
+		if header.Port < first || header.Port > last {
+			log.Printf("[WARN] Tried requesting non forward port: %d\n", header.Port)
+			stream.Close()
+			continue
+		}
+
+		target, err := net.Dial("tcp", net.JoinHostPort(service.addr, strconv.Itoa(int(header.Port))))
+		if err != nil {
+			log.Println("[WARN]", err)
+			stream.Close()
+			continue
+		}
+
+		go pipe(stream, target)
+	}
+}
+
+// runExit: dials the tunnel, then listens on one local port per remote port.
+// listen.port is an offset: each remote port is reachable locally on remotePort + listen.port
+// (remote 9005 with offset 2000 -> local 11005).
+func runExit(tunnel Tunnel, listen Endpoint, remotePorts []uint16) {
+	log.Printf("[INFO] (exitnode) ip %s offset %d.., remote ports %d-%d\n", listen.addr, listen.port, remotePorts[0], remotePorts[len(remotePorts)-1])
+	tunnelConn, err := net.Dial("tcp", tunnel.addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	session, err := yamux.Client(tunnelConn, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("[INFO] connected to tunnel at %s\n", tunnel.addr)
+
+	for _, remotePort := range remotePorts {
+		localPort := int(remotePort) + listen.port
+		listener, err := net.Listen("tcp", net.JoinHostPort(listen.addr, strconv.Itoa(localPort)))
+		if err != nil {
+			log.Printf("[WARN] local port %d unavailable: %s", localPort, err)
+			continue
+		}
+		go serveLocalPort(listener, session, remotePort)
+	}
+	select {} // block
+}
+
+// serveLocalPort: for every connection on one local port, open a stream and ask the entry for remotePort
+func serveLocalPort(listener net.Listener, session *yamux.Session, remotePort uint16) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			log.Println("[WARN]", err)
 			continue
 		}
 		stream, err := session.Open()
 		if err != nil {
-			log.Println(err)
+			log.Println("[WARN]", err)
 			continue
 		}
 
 		if err := (StreamHeader{Port: remotePort}).Write(stream); err != nil {
-			log.Println(err)
+			log.Println("[WARN]", err)
 			conn.Close()
 			continue
 		}
@@ -159,8 +197,6 @@ func runExit(tunnel Tunnel, host Endpoint, remotePort uint16) {
 }
 
 func main() {
-	tun := newTunnel("127.0.0.1", 10000)
-
 	cmd := &cli.Command{
 		Name:  "tcp-proxy",
 		Usage: "tunnel TCP connections over a single yamux session",
@@ -169,11 +205,23 @@ func main() {
 				Name:  "entry",
 				Usage: "accept the tunnel and forward streams to a local service",
 				Flags: []cli.Flag{
-					&cli.IntFlag{Name: "forward", Value: 8000, Usage: "what port to forward into the tunnel"},
+					&cli.StringFlag{Name: "tunnelip", Required: false, Value: "127.0.0.1", Usage: "ip the tunnel listens on"},
+					&cli.IntFlag{Name: "tunnelport", Required: false, Value: 45000, Usage: "port the tunnel listens on"},
+					&cli.IntFlag{Name: "portstart", Value: 25000, Usage: "first port this entry offers to exits (inclusive)"},
+					&cli.IntFlag{Name: "portend", Value: 25999, Usage: "last port this entry offers to exits (inclusive)"},
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
-					service := newEndpoint("127.0.0.1", int(c.Int("forward"))) // what gets tunneled
-					runEntry(*tun, *service)
+					tun := newTunnel(c.String("tunnelip"), c.Int("tunnelport"))
+					if (c.String("tunnelip") != "127.0.0.1") {
+						log.Printf("[WARN] tunnel ip is not on localhost, this could expose services to other devices\n")
+					}
+
+					var remotePorts []uint16
+					for i := c.Int("portstart"); i <= c.Int("portend"); i++ {
+						remotePorts = append(remotePorts, uint16(i))
+					}
+					service := newEndpoint("127.0.0.1", 0) // only the address is used; ports come from the stream headers
+					runEntry(*tun, *service, remotePorts)
 					return nil
 				},
 			},
@@ -181,13 +229,25 @@ func main() {
 				Name:  "exit",
 				Usage: "dial the tunnel and listen locally",
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "targetip", Required: true, Usage: "upstream host"},
-					&cli.IntFlag{Name: "targetport", Value: 28000, Usage: "upstream port"},
-					&cli.IntFlag{Name: "remoteport", Value: 8000, Usage: "forward port on the remote machine"},
+					&cli.StringFlag{Name: "tunnelip", Required: false, Value: "127.0.0.1", Usage: "ip of the entry's tunnel"},
+					&cli.IntFlag{Name: "tunnelport", Required: false, Value: 45000, Usage: "port the tunnel listens on"},
+					&cli.StringFlag{Name: "listenip", Value: "127.0.0.1", Usage: "ip to reach the ports on"},
+					&cli.IntFlag{Name: "offset", Value: 28000, Usage: "number added to each remote port to get the local port (remote 9005 + 2000 = local 11005)"},
+					&cli.IntFlag{Name: "remotestart", Value: 25000, Usage: "first port to request from the entry (must be inside the entry's range)"},
+					&cli.IntFlag{Name: "remoteend", Value: 25999, Usage: "last port to request from the entry (must be inside the entry's range)"},
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
-					gateway := newEndpoint(c.String("targetip"), int(c.Int("targetport"))) // where you connect to
-					runExit(*tun, *gateway, uint16(c.Int("remoteport")))
+					tun := newTunnel(c.String("tunnelip"), c.Int("tunnelport"))
+					if (c.String("tunnelip") != "127.0.0.1") {
+						log.Printf("[WARN] tunnel ip is not on localhost, this could expose services to other devices\n")
+					}
+
+					var remotePorts []uint16
+					for i := c.Int("remotestart"); i <= c.Int("remoteend"); i++ {
+						remotePorts = append(remotePorts, uint16(i))
+					}
+					listen := newEndpoint(c.String("listenip"), int(c.Int("offset"))) // listenip + offset (the port field holds the offset)
+					runExit(*tun, *listen, remotePorts)
 					return nil
 				},
 			},
