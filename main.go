@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/hashicorp/yamux"
@@ -30,9 +31,21 @@ const (
 	maxPort    = 65535
 )
 
-// portRange builds the inclusive list of ports between start and end, rejecting
-// out-of-range values that would otherwise silently wrap when cast to uint16.
-func portRange(start, end int) ([]uint16, error) {
+// parsePortRange parses an inclusive "START-END" port range (e.g. "8000-9000")
+// and rejects values that would otherwise silently wrap when cast to uint16.
+func parsePortRange(spec string) ([]uint16, error) {
+	startStr, endStr, ok := strings.Cut(spec, "-")
+	if !ok {
+		return nil, fmt.Errorf("invalid port range %q, expected START-END", spec)
+	}
+	start, err := strconv.Atoi(strings.TrimSpace(startStr))
+	if err != nil {
+		return nil, fmt.Errorf("invalid start port in %q: %w", spec, err)
+	}
+	end, err := strconv.Atoi(strings.TrimSpace(endStr))
+	if err != nil {
+		return nil, fmt.Errorf("invalid end port in %q: %w", spec, err)
+	}
 	if start < 1 || start > maxPort || end < 1 || end > maxPort {
 		return nil, fmt.Errorf("ports must be between 1 and %d, got %d-%d", maxPort, start, end)
 	}
@@ -254,22 +267,22 @@ func main() {
 				Name:  "entry",
 				Usage: "accept the tunnel and forward streams to a local service",
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "tunnelip", Required: false, Value: "127.0.0.1", Usage: "ip the tunnel listens on"},
-					&cli.IntFlag{Name: "tunnelport", Required: false, Value: 45000, Usage: "port the tunnel listens on"},
-					&cli.IntFlag{Name: "portstart", Value: 25000, Usage: "first port this entry offers to exits (inclusive)"},
-					&cli.IntFlag{Name: "portend", Value: 25999, Usage: "last port this entry offers to exits (inclusive)"},
+					&cli.StringFlag{Name: "tunnel-bind-ip", Required: false, Value: "127.0.0.1", Usage: "ip the tunnel listens on"},
+					&cli.IntFlag{Name: "tunnel-bind-port", Required: false, Value: 45000, Usage: "port the tunnel listens on"},
+					&cli.StringFlag{Name: "forward-ports", Value: "25000-25999", Usage: "inclusive START-END range this entry offers to exits"},
+					&cli.StringFlag{Name: "service-host", Value: "127.0.0.1", Usage: "host the forwarded ports are dialed on"},
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
-					tun := newTunnel(c.String("tunnelip"), c.Int("tunnelport"))
-					if c.String("tunnelip") != "127.0.0.1" {
+					tun := newTunnel(c.String("tunnel-bind-ip"), c.Int("tunnel-bind-port"))
+					if c.String("tunnel-bind-ip") != "127.0.0.1" {
 						log.Printf("[WARN] tunnel ip is not on localhost, this could expose services to other devices\n")
 					}
 
-					remotePorts, err := portRange(c.Int("portstart"), c.Int("portend"))
+					remotePorts, err := parsePortRange(c.String("forward-ports"))
 					if err != nil {
 						return err
 					}
-					service := newEndpoint("127.0.0.1", 0) // only the address is used; ports come from the stream headers
+					service := newEndpoint(c.String("service-host"), 0) // only the address is used; ports come from the stream headers
 					runEntry(*tun, *service, remotePorts)
 					return nil
 				},
@@ -278,24 +291,23 @@ func main() {
 				Name:  "exit",
 				Usage: "dial the tunnel and listen locally",
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "tunnelip", Required: false, Value: "127.0.0.1", Usage: "ip of the entry's tunnel"},
-					&cli.IntFlag{Name: "tunnelport", Required: false, Value: 45000, Usage: "port the tunnel listens on"},
-					&cli.StringFlag{Name: "listenip", Value: "127.0.0.1", Usage: "ip to reach the ports on"},
-					&cli.IntFlag{Name: "offset", Value: 28000, Usage: "number added to each remote port to get the local port (remote 9005 + 2000 = local 11005)"},
-					&cli.IntFlag{Name: "remotestart", Value: 25000, Usage: "first port to request from the entry (must be inside the entry's range)"},
-					&cli.IntFlag{Name: "remoteend", Value: 25999, Usage: "last port to request from the entry (must be inside the entry's range)"},
+					&cli.StringFlag{Name: "tunnel-host", Required: false, Value: "127.0.0.1", Usage: "ip of the entry's tunnel"},
+					&cli.IntFlag{Name: "tunnel-port", Required: false, Value: 45000, Usage: "port the tunnel listens on"},
+					&cli.StringFlag{Name: "listen-ip", Value: "127.0.0.1", Usage: "ip to reach the ports on"},
+					&cli.IntFlag{Name: "local-port-offset", Value: 28000, Usage: "number added to each remote port to get the local port (remote 9005 + 2000 = local 11005)"},
+					&cli.StringFlag{Name: "remote-ports", Value: "25000-25999", Usage: "inclusive START-END range to request from the entry (must be inside the entry's forward-ports)"},
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
-					tun := newTunnel(c.String("tunnelip"), c.Int("tunnelport"))
-					if c.String("tunnelip") != "127.0.0.1" {
+					tun := newTunnel(c.String("tunnel-host"), c.Int("tunnel-port"))
+					if c.String("tunnel-host") != "127.0.0.1" {
 						log.Printf("[WARN] tunnel ip is not on localhost, this could expose services to other devices\n")
 					}
 
-					remotePorts, err := portRange(c.Int("remotestart"), c.Int("remoteend"))
+					remotePorts, err := parsePortRange(c.String("remote-ports"))
 					if err != nil {
 						return err
 					}
-					listen := newEndpoint(c.String("listenip"), int(c.Int("offset"))) // listenip + offset (the port field holds the offset)
+					listen := newEndpoint(c.String("listen-ip"), int(c.Int("local-port-offset"))) // listen-ip + offset (the port field holds the offset)
 					runExit(*tun, *listen, remotePorts)
 					return nil
 				},

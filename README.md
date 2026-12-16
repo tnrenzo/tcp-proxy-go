@@ -28,26 +28,26 @@ or encryption. as a workaround, you can use a SSH tunnel for example:
 
 machine A:
 ```sh
-tcp-proxy entry -tunnelip 127.0.0.1 -tunnelport 1111 -portstart 8000 -portend 9000
+tcp-proxy entry --tunnel-bind-ip 127.0.0.1 --tunnel-bind-port 1111 --forward-ports 8000-9000
 ```
 
 machine B:
 ```sh
 ssh -N -f -L 127.0.0.1:1112:127.0.0.1:1111 user@machine-A
-tcp-proxy exit -tunnelip 127.0.0.1 -tunnelport 1112 -offset 2000 -remotestart 8000 -remoteend 9000
+tcp-proxy exit --tunnel-host 127.0.0.1 --tunnel-port 1112 --local-port-offset 2000 --remote-ports 8000-9000
 ```
 
 simple example without ssh tunnel (services will be exposed):
 forward a port range on machine A:
 ```sh
-tcp-proxy entry -tunnelip 0.0.0.0 -tunnelport 1111 -portstart 8000 -portend 9000
+tcp-proxy entry --tunnel-bind-ip 0.0.0.0 --tunnel-bind-port 1111 --forward-ports 8000-9000
 ```
 
 connect with offset on machine B:
 ```sh
-tcp-proxy exit -tunnelip <machine A's ip> -tunnelport 1111 -offset 2000 -remotestart 8000 -remoteend 9000
+tcp-proxy exit --tunnel-host <machine A's ip> --tunnel-port 1111 --local-port-offset 2000 --remote-ports 8000-9000
 ```
-this would make every service running on machine A on ports 8000-9000 accessible on ports 10000-11000 on machine B (bound to localhost unless you pass `-listenip`)
+this would make every service running on machine A on ports 8000-9000 accessible on ports 10000-11000 on machine B (bound to localhost unless you pass `--listen-ip`)
 
 ## build
 ```sh
