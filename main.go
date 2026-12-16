@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
 	"strconv"
+	"sync"
 
 	"github.com/hashicorp/yamux"
 	"github.com/urfave/cli/v3"
@@ -23,7 +25,26 @@ type Endpoint struct {
 	port int
 }
 
-const headersize = 2
+const (
+	headersize = 2
+	maxPort    = 65535
+)
+
+// portRange builds the inclusive list of ports between start and end, rejecting
+// out-of-range values that would otherwise silently wrap when cast to uint16.
+func portRange(start, end int) ([]uint16, error) {
+	if start < 1 || start > maxPort || end < 1 || end > maxPort {
+		return nil, fmt.Errorf("ports must be between 1 and %d, got %d-%d", maxPort, start, end)
+	}
+	if start > end {
+		return nil, fmt.Errorf("start port %d is greater than end port %d", start, end)
+	}
+	ports := make([]uint16, 0, end-start+1)
+	for p := start; p <= end; p++ {
+		ports = append(ports, uint16(p))
+	}
+	return ports, nil
+}
 
 type StreamHeader struct {
 	Port uint16
@@ -59,29 +80,53 @@ func ReadHeader(r io.Reader) (StreamHeader, error) {
 
 func pipe(a, b net.Conn) {
 	/* Copies bytes both ways between connections */
-	defer a.Close()
-	defer b.Close()
+
+	// yamux streams have no half-close, so when either direction finishes we
+	// must tear down both sides. Otherwise the remaining io.Copy blocks forever
+	// on a peer that never closes and the connection leaks.
+	var once sync.Once
+	closeBoth := func() {
+		once.Do(func() {
+			a.Close()
+			b.Close()
+		})
+	}
+	defer closeBoth()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
 
 	go func() {
+		defer wg.Done()
 		r, err := io.Copy(b, a)
 		// ignore close errors to prevent log spam
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Println("[WARN]", err)
 		}
 		log.Printf("[INFO] %s->%s: %d bytes", a.RemoteAddr().String(), b.RemoteAddr().String(), r) // src->dst
+		closeBoth()
 	}()
 
-	s, err := io.Copy(a, b)
-	if err != nil && !errors.Is(err, net.ErrClosed) {
-		log.Println("[WARN]", err)
-	}
-	log.Printf("[INFO] %s->%s: %d bytes", b.RemoteAddr().String(), a.RemoteAddr().String(), s)
+	go func() {
+		defer wg.Done()
+		s, err := io.Copy(a, b)
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Println("[WARN]", err)
+		}
+		log.Printf("[INFO] %s->%s: %d bytes", b.RemoteAddr().String(), a.RemoteAddr().String(), s)
+		closeBoth()
+	}()
 
+	wg.Wait()
 }
 
 // runEntry: waits for exits to connect to the tunnel address and serves each one in its own goroutine.
 // Only service.addr is used; the port to dial comes from each stream's header (service.port is ignored).
 func runEntry(tunnel Tunnel, service Endpoint, remotePortsList []uint16) {
+	if len(remotePortsList) == 0 {
+		log.Println("[WARN] no remote ports configured, nothing to forward")
+		return
+	}
 	log.Printf("[INFO] (entrynode) forwaring %d-%d\n", remotePortsList[0], remotePortsList[len(remotePortsList)-1])
 	listener, err := net.Listen("tcp", tunnel.addr)
 	if err != nil {
@@ -112,6 +157,10 @@ func runEntry(tunnel Tunnel, service Endpoint, remotePortsList []uint16) {
 func serveTunnel(session *yamux.Session, service Endpoint, remotePortsList []uint16) {
 	defer log.Printf("[INFO] tunnel from %s closed. waiting for new conn...\n", session.RemoteAddr().String())
 	defer session.Close()
+	if len(remotePortsList) == 0 {
+		log.Println("[WARN] no remote ports configured, refusing tunnel")
+		return
+	}
 	for {
 		stream, err := session.Accept()
 		if err != nil {
@@ -212,13 +261,13 @@ func main() {
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
 					tun := newTunnel(c.String("tunnelip"), c.Int("tunnelport"))
-					if (c.String("tunnelip") != "127.0.0.1") {
+					if c.String("tunnelip") != "127.0.0.1" {
 						log.Printf("[WARN] tunnel ip is not on localhost, this could expose services to other devices\n")
 					}
 
-					var remotePorts []uint16
-					for i := c.Int("portstart"); i <= c.Int("portend"); i++ {
-						remotePorts = append(remotePorts, uint16(i))
+					remotePorts, err := portRange(c.Int("portstart"), c.Int("portend"))
+					if err != nil {
+						return err
 					}
 					service := newEndpoint("127.0.0.1", 0) // only the address is used; ports come from the stream headers
 					runEntry(*tun, *service, remotePorts)
@@ -238,13 +287,13 @@ func main() {
 				},
 				Action: func(ctx context.Context, c *cli.Command) error {
 					tun := newTunnel(c.String("tunnelip"), c.Int("tunnelport"))
-					if (c.String("tunnelip") != "127.0.0.1") {
+					if c.String("tunnelip") != "127.0.0.1" {
 						log.Printf("[WARN] tunnel ip is not on localhost, this could expose services to other devices\n")
 					}
 
-					var remotePorts []uint16
-					for i := c.Int("remotestart"); i <= c.Int("remoteend"); i++ {
-						remotePorts = append(remotePorts, uint16(i))
+					remotePorts, err := portRange(c.Int("remotestart"), c.Int("remoteend"))
+					if err != nil {
+						return err
 					}
 					listen := newEndpoint(c.String("listenip"), int(c.Int("offset"))) // listenip + offset (the port field holds the offset)
 					runExit(*tun, *listen, remotePorts)
